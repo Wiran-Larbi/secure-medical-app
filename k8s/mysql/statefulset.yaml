@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: secureapp
+  labels:
+    app: mysql
+    component: database
+    app.kubernetes.io/part-of: secureapp
+spec:
+  serviceName: mysql
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mysql
+      component: database
+  template:
+    metadata:
+      labels:
+        app: mysql
+        component: database
+        app.kubernetes.io/part-of: secureapp
+    spec:
+      containers:
+        - name: mysql
+          image: mysql:8.0
+          ports:
+            - containerPort: 3306
+              name: mysql
+          env:
+            # Secrets
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: db-root-password
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: db-password
+            # ConfigMap
+            - name: MYSQL_DATABASE
+              valueFrom:
+                configMapKeyRef:
+                  name: mysql-config
+                  key: db-name
+            - name: MYSQL_USER
+              valueFrom:
+                configMapKeyRef:
+                  name: mysql-config
+                  key: db-username
+          volumeMounts:
+            - name: mysql-data
+              mountPath: /var/lib/mysql
+          # Readiness probe — checks MySQL is accepting connections
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - "-c"
+                - mysqladmin ping -uroot -p${MYSQL_ROOT_PASSWORD}
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          # Liveness probe — restarts container if MySQL becomes unresponsive
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - "-c"
+                - mysqladmin ping -uroot -p${MYSQL_ROOT_PASSWORD}
+            initialDelaySeconds: 60
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: mysql-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: standard-rwo
+        resources:
+          requests:
+            storage: 10Gi

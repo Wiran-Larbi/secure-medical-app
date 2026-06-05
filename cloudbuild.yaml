@@ -1,0 +1,155 @@
+substitutions:
+  _AR_REGION: 'us-west1'
+  _AR_REPO: 'secureapp-docker'
+  _GKE_CLUSTER: 'secure-medical-cluster'
+  _GKE_REGION: 'us-east1'
+
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-backend'
+    args:
+      - 'build'
+      - '-t'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/backend:$SHORT_SHA'
+      - '-t'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/backend:latest'
+      - './backend'
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-frontend'
+    args:
+      - 'build'
+      - '-t'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/frontend:$SHORT_SHA'
+      - '-t'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/frontend:latest'
+      - './frontend'
+    waitFor: ['-']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-backend'
+    args:
+      - 'push'
+      - '--all-tags'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/backend'
+    waitFor: ['build-backend']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-frontend'
+    args:
+      - 'push'
+      - '--all-tags'
+      - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/frontend'
+    waitFor: ['build-frontend']
+
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: 'fetch-secrets'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        gcloud secrets versions access latest \
+          --secret=application-properties \
+          --project=$PROJECT_ID > /workspace/application.properties
+        gcloud secrets versions access latest \
+          --secret=keystore \
+          --project=$PROJECT_ID > /workspace/keystore.p12
+        echo "✅ Secrets fetched from Secret Manager"
+    waitFor: ['-']
+
+  - name: 'gcr.io/cloud-builders/kubectl'
+    id: 'deploy'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+
+        gcloud container clusters get-credentials ${_GKE_CLUSTER} \
+          --region=${_GKE_REGION} \
+          --project=$PROJECT_ID
+        echo "Authenticated with GKE cluster"
+
+        kubectl apply -f k8s/namespace.yaml
+        kubectl create secret generic backend-secure-files \
+          --namespace=secureapp \
+          --from-file=application.properties=/workspace/application.properties \
+          --from-file=keystore.p12=/workspace/keystore.p12 \
+          --dry-run=client -o yaml | kubectl apply -f -
+        echo "backend-secure-files secret created"
+
+        DB_PASS=$$(grep '^spring.datasource.password=' /workspace/application.properties | cut -d'=' -f2-)
+        kubectl create secret generic mysql-secret \
+          --namespace=secureapp \
+          --from-literal=db-password="$$DB_PASS" \
+          --from-literal=db-root-password="$$DB_PASS" \
+          --dry-run=client -o yaml | kubectl apply -f -
+        echo "mysql-secret created"
+
+        kubectl apply -f k8s/mysql/
+        kubectl apply -f k8s/redis/
+        echo "Waiting for MySQL..."
+        kubectl -n secureapp rollout status statefulset/mysql --timeout=600s
+        echo "Waiting for Redis..."
+        kubectl -n secureapp rollout status statefulset/redis --timeout=600s
+        echo "Databases ready"
+
+        kubectl apply -f k8s/frontend/service.yaml
+        kubectl apply -f k8s/backend/service.yaml
+        kubectl apply -f k8s/backend/backendconfig.yaml
+        kubectl apply -f k8s/ingress.yaml
+
+        echo "Waiting for GKE Ingress external IP..."
+        EXTERNAL_IP=""
+        TRIES=0
+        while [ -z "$$EXTERNAL_IP" ]; do
+          sleep 10
+          TRIES=$$(($$TRIES + 1))
+          EXTERNAL_IP=$$(kubectl get ingress secureapp-ingress -n secureapp \
+            -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
+          if [ "$$EXTERNAL_IP" = "null" ]; then EXTERNAL_IP=""; fi
+          if [ $$TRIES -ge 60 ]; then
+            echo "Timed out waiting for Ingress IP after 10 minutes"
+            exit 1
+          fi
+        done
+        echo "Ingress External IP: $$EXTERNAL_IP"
+
+        sed -i "s/EXTERNAL_IP/$$EXTERNAL_IP/g" k8s/backend/configmap.yaml
+        kubectl apply -f k8s/backend/configmap.yaml
+        kubectl apply -f k8s/frontend/configmap.yaml
+
+        BACKEND_TAG="${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/backend:$SHORT_SHA"
+        sed -i "s|BACKEND_IMAGE_PLACEHOLDER|$$BACKEND_TAG|g" k8s/backend/deployment.yaml
+        kubectl apply -f k8s/backend/
+        echo "Waiting for backend rollout..."
+        kubectl -n secureapp rollout status deployment/backend --timeout=600s
+
+        FRONTEND_TAG="${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/frontend:$SHORT_SHA"
+        sed -i "s|FRONTEND_IMAGE_PLACEHOLDER|$$FRONTEND_TAG|g" k8s/frontend/deployment.yaml
+        kubectl apply -f k8s/frontend/
+        echo "Waiting for frontend rollout..."
+        kubectl -n secureapp rollout status deployment/frontend --timeout=600s
+
+        echo ""
+        echo "═══════════════════════════════════════════"
+        echo "  DEPLOYMENT COMPLETE"
+        echo "═══════════════════════════════════════════"
+        echo ""
+        kubectl -n secureapp get pods
+        echo ""
+        kubectl -n secureapp get svc
+        echo ""
+        kubectl -n secureapp get ingress
+    waitFor: ['push-backend', 'push-frontend', 'fetch-secrets']
+
+images:
+  - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/backend:$SHORT_SHA'
+  - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/frontend:$SHORT_SHA'
+  - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/backend:latest'
+  - '${_AR_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/frontend:latest'
+
+options:
+  defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
+
+timeout: '1800s'

@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-config
+  namespace: secureapp
+  labels:
+    app: mysql
+    component: database
+    app.kubernetes.io/part-of: secureapp
+data:
+  db-name: "secureapp"
+  db-username: "secureapp"

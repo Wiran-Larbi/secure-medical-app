@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-svc
+  namespace: secureapp
+  labels:
+    app: backend
+    component: api
+    app.kubernetes.io/part-of: secureapp
+  annotations:
+    cloud.google.com/backend-config: '{"default": "backend-healthcheck"}'
+spec:
+  type: ClusterIP
+  selector:
+    app: backend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

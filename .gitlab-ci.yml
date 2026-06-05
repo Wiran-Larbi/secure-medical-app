@@ -1,0 +1,452 @@
+stages:
+  - test
+  - code-security
+  - dependency
+  - build
+  - container-scan
+  - deploy
+
+variables:
+  REGISTRY: $CI_REGISTRY_IMAGE
+  BACKEND_IMAGE: $REGISTRY/backend:$CI_COMMIT_SHORT_SHA
+  FRONTEND_IMAGE: $REGISTRY/frontend:$CI_COMMIT_SHORT_SHA
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  # SonarCloud
+  SONAR_HOST_URL: "https://sonarcloud.io"
+  # Semgrep
+  SEMGREP_APP_TOKEN: $SEMGREP_APP_TOKEN
+
+include:
+  - template: Security/SAST.gitlab-ci.yml
+  - template: Security/Secret-Detection.gitlab-ci.yml
+  - template: Security/Dependency-Scanning.gitlab-ci.yml
+
+secret_detection:
+  stage: code-security
+
+semgrep-sast:
+  stage: code-security
+
+backend:test:
+  stage: test
+  image: maven:3.9-eclipse-temurin-21-alpine
+
+  services:
+    - name: docker:24-dind
+      alias: docker
+      command: ["--tls=false"]
+    - name: mysql:8.0
+      alias: db
+    - name: redis:7-alpine
+      alias: redis
+
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+
+    MYSQL_DATABASE: testdb
+    MYSQL_USER: testuser
+    MYSQL_PASSWORD: testpassword
+    MYSQL_ROOT_PASSWORD: rootpassword
+
+    SPRING_DATASOURCE_URL: jdbc:mysql://db:3306/testdb
+    SPRING_DATASOURCE_USERNAME: testuser
+    SPRING_DATASOURCE_PASSWORD: testpassword
+
+    SPRING_DATA_REDIS_HOST: redis
+    SPRING_DATA_REDIS_PORT: "6379"
+
+    SERVER_SSL_ENABLED: "false"
+    SERVER_PORT: "8080"
+
+  script:
+    - apk add --no-cache mysql-client curl bash
+    - curl --silent "https://gitlab.com/gitlab-org/incubation-engineering/mobile-devops/download-secure-files/-/raw/main/installer" | bash
+    - ls -la .secure_files
+    - |
+      echo "Waiting for MySQL..."
+      MAX_TRIES=30
+      COUNT=0
+
+      until mysqladmin ping -h db -P 3306 --protocol=tcp --silent; do
+        COUNT=$((COUNT + 1))
+        if [ $COUNT -ge $MAX_TRIES ]; then
+          echo "MySQL did not become ready in time, aborting."
+          exit 1
+        fi
+        echo "MySQL not ready yet ($COUNT/$MAX_TRIES), retrying in 3s..."
+        sleep 3
+      done
+
+      echo "MySQL is ready"
+    - cd backend && mvn test -q -Dspring.config.location=file:../.secure_files/application.properties
+
+  artifacts:
+    when: always
+    reports:
+      junit: backend/target/surefire-reports/TEST-*.xml
+    expire_in: 1 week
+  only:
+    changes:
+      - backend/**/*
+      - .gitlab-ci.yml
+
+frontend:test:
+  stage: test
+  image: node:20-alpine
+  script:
+    - cd frontend
+    - npm ci
+    - npm test -- --watchAll=false --ci
+  only:
+    changes:
+      - frontend/**/*
+      - .gitlab-ci.yml
+
+sonarcloud:
+  stage: code-security
+  image: maven:3.9-eclipse-temurin-21-alpine
+  variables:
+    SONAR_USER_HOME: "${CI_PROJECT_DIR}/.sonar"
+    GIT_DEPTH: "0"
+  cache:
+    key: "${CI_JOB_NAME}"
+    paths:
+      - .sonar/cache
+  script:
+    - mvn -f backend/pom.xml compile org.sonarsource.scanner.maven:sonar-maven-plugin:sonar
+      -DskipTests=true
+      -Dmaven.test.skip=true
+      -q
+  only:
+    refs:
+      - merge_requests
+      - main
+    changes:
+      - backend/**/*
+      - .gitlab-ci.yml
+
+semgrep:
+  stage: code-security
+  image: semgrep/semgrep
+  script:
+    - semgrep ci
+      --config=auto
+      --config=p/owasp-top-ten
+      --config=p/java
+      --config=p/react
+      --config=p/jwt
+      --config=p/secrets
+      --sarif
+      --output=semgrep-report.sarif
+  artifacts:
+    when: always
+    paths:
+      - semgrep-report.sarif
+    reports:
+      sast: semgrep-report.sarif
+    expire_in: 1 week
+  variables:
+    SEMGREP_APP_TOKEN: $SEMGREP_APP_TOKEN
+  only:
+    changes:
+      - backend/**/*
+      - frontend/**/*
+      - .gitlab-ci.yml
+
+owasp:dependency-check:
+  stage: dependency
+  image: maven:3.9-eclipse-temurin-21-alpine
+  script:
+    - echo "NVD key length = ${#NVD_API_KEY}"
+    - cd backend
+    - mvn org.owasp:dependency-check-maven:check
+      -DfailBuildOnCVSS=7
+      -Dformats=HTML,JSON
+      -DnvdApiKey=$NVD_API_KEY
+      -q
+  artifacts:
+    when: always
+    paths:
+      - backend/target/dependency-check-report.html
+      - backend/target/dependency-check-report.json
+    expire_in: 1 week
+  allow_failure: true
+  only:
+    changes:
+      - backend/**/*
+      - .gitlab-ci.yml
+
+sbom:generate:
+  stage: dependency
+  image: maven:3.9-eclipse-temurin-21-alpine
+  script:
+    - cd backend
+    - mvn org.cyclonedx:cyclonedx-maven-plugin:makeAggregateBom -q
+  artifacts:
+    when: always
+    paths:
+      - backend/target/bom.json
+      - backend/target/bom.xml
+    expire_in: 1 month
+  only:
+    changes:
+      - backend/**/*
+      - .gitlab-ci.yml
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STAGE: container-scan
+# GitLab Container Scanning runs automatically from template above (Ultimate).
+# We add Hadolint for Dockerfile linting and Trivy for explicit image scanning.
+# Trivy jobs depend on build stage — images must exist before scanning.
+# ──────────────────────────────────────────────────────────────────────────────
+hadolint:backend:
+  stage: container-scan
+  image: hadolint/hadolint:latest-alpine
+  script:
+    - hadolint backend/Dockerfile
+  allow_failure: false
+  only:
+    changes:
+      - backend/Dockerfile
+      - .gitlab-ci.yml
+
+hadolint:frontend:
+  stage: container-scan
+  image: hadolint/hadolint:latest-alpine
+  script:
+    - hadolint frontend/Dockerfile
+  allow_failure: false
+  only:
+    changes:
+      - frontend/Dockerfile
+      - .gitlab-ci.yml
+
+trivy:backend:
+  stage: container-scan
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  variables:
+    GIT_STRATEGY: none
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+    TRIVY_AUTH_URL: "$CI_REGISTRY"
+    TRIVY_NO_PROGRESS: "true"
+    TRIVY_CACHE_DIR: ".trivycache/"
+  cache:
+    paths:
+      - .trivycache/
+  script:
+  - trivy image --scanners vuln --exit-code 0 --severity HIGH,CRITICAL --ignore-unfixed --format json --output trivy-backend-report.json "$BACKEND_IMAGE"
+  artifacts:
+    when: always
+    paths:
+      - trivy-backend-report.json
+    expire_in: 1 week
+  needs: [build:backend]
+  only:
+    changes:
+      - backend/**/*
+      - k8s/**/*
+      - .gitlab-ci.yml
+
+trivy:frontend:
+  stage: container-scan
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  variables:
+    GIT_STRATEGY: none
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+    TRIVY_AUTH_URL: "$CI_REGISTRY"
+    TRIVY_NO_PROGRESS: "true"
+    TRIVY_CACHE_DIR: ".trivycache/"
+  cache:
+    paths:
+      - .trivycache/
+  script:
+    - trivy image --scanners vuln --exit-code 0 --severity HIGH,CRITICAL --ignore-unfixed --format json --output trivy-frontend-report.json "$FRONTEND_IMAGE"
+  artifacts:
+    when: always
+    paths:
+      - trivy-frontend-report.json
+    expire_in: 1 week
+  needs: [build:frontend]
+  only:
+    changes:
+      - frontend/**/*
+      - k8s/**/*
+      - .gitlab-ci.yml
+
+build:backend:
+  stage: build
+  image: docker:24
+  services:
+    - name: docker:24-dind
+      alias: docker
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - docker build -t "$BACKEND_IMAGE" ./backend
+    - docker push "$BACKEND_IMAGE"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        docker tag "$BACKEND_IMAGE" "$REGISTRY/backend:latest"
+        docker push "$REGISTRY/backend:latest"
+      fi
+  only:
+    changes:
+      - backend/**/*
+      - k8s/**/*
+      - .gitlab-ci.yml
+
+build:frontend:
+  stage: build
+  image: docker:24
+  services:
+    - name: docker:24-dind
+      alias: docker
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - docker build -t "$FRONTEND_IMAGE" ./frontend
+    - docker push "$FRONTEND_IMAGE"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then
+        docker tag "$FRONTEND_IMAGE" "$REGISTRY/frontend:latest"
+        docker push "$REGISTRY/frontend:latest"
+      fi
+  only:
+    changes:
+      - frontend/**/*
+      - backend/**/*
+      - k8s/**/*
+      - .gitlab-ci.yml
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STAGE: deploy
+# Deploy to GKE Autopilot via GitLab Agent (gke-agent).
+# Manual trigger on main branch only.
+# Requires these CI/CD variables (protected + masked):
+#   KUBE_DB_PASSWORD, KUBE_DB_ROOT_PASSWORD, KUBE_JWT_SECRET,
+#   KUBE_SSL_KEY_STORE_PASSWORD, KUBE_MAIL_USERNAME, KUBE_MAIL_PASSWORD,
+#   KUBE_GITHUB_CLIENT_ID, KUBE_GITHUB_CLIENT_SECRET,
+#   KUBE_GOOGLE_CLIENT_ID, KUBE_GOOGLE_CLIENT_SECRET
+# ──────────────────────────────────────────────────────────────────────────────
+deploy:gke:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl bash
+    - curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+    - chmod +x ./kubectl
+    - mv ./kubectl /usr/local/bin/kubectl
+  script:
+    # ── Connect to GKE via GitLab Agent ──
+    - kubectl config use-context dotcipher/secureapp:gke-agent
+
+    # ── Create namespace ──
+    - kubectl apply -f k8s/namespace.yaml
+
+    # ── Create image pull secret for GitLab Container Registry ──
+    - |
+      kubectl create secret docker-registry regcred \
+        --namespace=secureapp \
+        --docker-server="$CI_REGISTRY" \
+        --docker-username="$CI_REGISTRY_USER" \
+        --docker-password="$CI_REGISTRY_PASSWORD" \
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    # ── Download GitLab Secure Files (application.properties, keystore.p12) ──
+    - curl --silent "https://gitlab.com/gitlab-org/incubation-engineering/mobile-devops/download-secure-files/-/raw/main/installer" | bash
+
+    # ── Create backend-secure-files Secret ──
+    - |
+      kubectl create secret generic backend-secure-files \
+        --namespace=secureapp \
+        --from-file=application.properties=.secure_files/application.properties \
+        --from-file=keystore.p12=.secure_files/keystore.p12 \
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    # ── Extract DB Password & Create MySQL Secret ──
+    - |
+      DB_PASS=$(grep '^spring.datasource.password=' .secure_files/application.properties | cut -d'=' -f2-)
+      kubectl create secret generic mysql-secret \
+        --namespace=secureapp \
+        --from-literal=db-password="$DB_PASS" \
+        --from-literal=db-root-password="$DB_PASS" \
+        --dry-run=client -o yaml | kubectl apply -f -
+
+    # ── Apply infrastructure (MySQL + Redis) ──
+    - kubectl apply -f k8s/mysql/
+    - kubectl apply -f k8s/redis/
+
+    # ── Wait for databases to be ready ──
+    - kubectl -n secureapp rollout status statefulset/mysql --timeout=600s
+    - kubectl -n secureapp rollout status statefulset/redis --timeout=600s
+
+    # ── Apply Services and Ingress first (to provision External IP) ──
+    - kubectl apply -f k8s/frontend/service.yaml
+    - kubectl apply -f k8s/backend/service.yaml
+    - kubectl apply -f k8s/ingress.yaml
+
+    # ── Wait for Ingress to get External IP ──
+    - |
+      echo "Waiting for GKE Ingress to be assigned an External IP..."
+      EXTERNAL_IP=""
+      while [ -z "$EXTERNAL_IP" ]; do
+        sleep 10
+        EXTERNAL_IP=$(kubectl get ingress secureapp-ingress -n secureapp -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        if [ "$EXTERNAL_IP" == "null" ]; then EXTERNAL_IP=""; fi
+      done
+      echo "Assigned External IP: $EXTERNAL_IP"
+
+    # ── Apply ConfigMaps with the dynamic IP ──
+    - sed -i "s/EXTERNAL_IP/$EXTERNAL_IP/g" k8s/backend/configmap.yaml
+    - kubectl apply -f k8s/backend/configmap.yaml
+    - kubectl apply -f k8s/frontend/configmap.yaml
+
+    # ── Patch image tags and apply backend deployment ──
+    - sed -i "s|BACKEND_IMAGE_PLACEHOLDER|$BACKEND_IMAGE|g" k8s/backend/deployment.yaml
+    - kubectl apply -f k8s/backend/
+    - kubectl -n secureapp rollout status deployment/backend --timeout=600s
+
+    # ── Patch image tags and apply frontend deployment ──
+    - sed -i "s|FRONTEND_IMAGE_PLACEHOLDER|$FRONTEND_IMAGE|g" k8s/frontend/deployment.yaml
+    - kubectl apply -f k8s/frontend/
+    - kubectl -n secureapp rollout status deployment/frontend --timeout=600s
+
+    # ── Show deployment status ──
+    - echo "=== Deployment Complete ==="
+    - kubectl -n secureapp get pods
+    - kubectl -n secureapp get svc
+    - kubectl -n secureapp get ingress
+  environment:
+    name: production
+  tags:
+    - dotcipher-tag
+  only:
+    refs:
+      - main
+    changes:
+      - backend/**/*
+      - frontend/**/*
+      - k8s/**/*
+      - .gitlab-ci.yml
+  when: manual
+  needs:
+    - build:backend
+    - build:frontend
+    - trivy:backend
+    - trivy:frontend
